@@ -3,15 +3,22 @@
 # Runtime shell variables are escaped as $$ so Buildkite's pipeline-upload
 # interpolation leaves them for the agent shell to expand.
 #
-# Each step is self-contained: it installs the project's pinned toolchain
-# (Go from .go-version, Node 24) before running the check, so it does not
-# rely on anything being preinstalled on the hosted agent.
+# Each step installs the project's pinned toolchain (Go from .go-version,
+# Node 24) so it does not rely on anything preinstalled on the hosted agent.
+# Dependency downloads (npm, Go modules, Go build cache) are kept inside the
+# workspace and cached between builds via the hosted-agent cache.
+#
+# The server package embeds the built web app and docs (//go:embed site / docs
+# in server/server.go), so any Go compile/vet/test needs those assets. They are
+# built once in "build-assets" and shared to the Go steps as artifacts.
 
 agents:
   queue: "linux-medium"
 
 _node_setup: &node_setup |-
   set -euo pipefail
+  export npm_config_cache="$$PWD/.cache/npm"
+  mkdir -p "$$npm_config_cache"
   echo "--- :nodejs: Installing Node 24"
   curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt -o /tmp/node-shasums.txt
   NODE_TARBALL=$$(grep 'linux-x64.tar.gz' /tmp/node-shasums.txt | head -1 | awk '{print $$2}')
@@ -24,17 +31,24 @@ _node_setup: &node_setup |-
 _go_setup: &go_setup |-
   set -euo pipefail
   GOVER=$$(cat .go-version)
+  export GOPATH="$$HOME/go"
+  export GOMODCACHE="$$PWD/.cache/go-mod"
+  export GOCACHE="$$PWD/.cache/go-build"
+  mkdir -p "$$GOMODCACHE" "$$GOCACHE"
   echo "--- :golang: Installing Go $${GOVER}"
   curl -fsSL "https://go.dev/dl/go$${GOVER}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
   rm -rf "$$HOME/goroot" && mkdir -p "$$HOME/goroot"
   tar -C "$$HOME/goroot" --strip-components=1 -xzf /tmp/go.tar.gz
-  export GOPATH="$$HOME/go"
   export PATH="$$HOME/goroot/bin:$$GOPATH/bin:$$PATH"
   go version
 
 steps:
+  # ---------- rank 1: unit tests (code only) ----------
   - label: ":javascript: web unit tests (vitest)"
     key: "web-test"
+    cache:
+      paths: [ ".cache/npm" ]
+      name: "npm-cache"
     command:
       - *node_setup
       - "echo '--- :npm: install'"
@@ -42,8 +56,12 @@ steps:
       - "echo '+++ :vitest: run'"
       - "npm run test"
 
+  # ---------- rank 3: lint & format ----------
   - label: ":eslint: web lint"
     key: "web-lint"
+    cache:
+      paths: [ ".cache/npm" ]
+      name: "npm-cache"
     command:
       - *node_setup
       - "echo '--- :npm: install'"
@@ -53,6 +71,9 @@ steps:
 
   - label: ":prettier: web format check"
     key: "web-fmt-check"
+    cache:
+      paths: [ ".cache/npm" ]
+      name: "npm-cache"
     command:
       - *node_setup
       - "echo '--- :npm: install'"
@@ -66,3 +87,88 @@ steps:
       - *go_setup
       - "echo '+++ :golang: gofmt -l'"
       - "out=$$(gofmt -l .); if [ -n \"$$out\" ]; then echo 'Unformatted files:'; echo \"$$out\"; exit 1; fi; echo 'All Go files gofmt-clean'"
+
+  - label: ":golang: template vendor check"
+    key: "template-check"
+    cache:
+      paths: [ ".cache/go-mod", ".cache/go-build" ]
+      name: "go-cache"
+    command:
+      - *go_setup
+      - "echo '+++ :golang: make template-check'"
+      - "make template-check"
+
+  # ---------- shared build of embedded assets (web + docs) ----------
+  - label: ":package: build embedded assets (web + docs)"
+    key: "build-assets"
+    cache:
+      paths: [ ".cache/npm" ]
+      name: "npm-cache"
+    command:
+      - *node_setup
+      - "echo '--- :webpack: make web'"
+      - "make web"
+      - "echo '--- :material-design: make docs'"
+      - "make docs"
+      - "echo '+++ :buildkite: upload embedded assets'"
+      - "buildkite-agent artifact upload 'server/site/**/*'"
+      - "buildkite-agent artifact upload 'server/docs/**/*'"
+
+  # ---------- rank 2: type-check / vet ----------
+  - label: ":golang: go vet"
+    key: "go-vet"
+    depends_on: "build-assets"
+    cache:
+      paths: [ ".cache/go-mod", ".cache/go-build" ]
+      name: "go-cache"
+    command:
+      - *go_setup
+      - "echo '--- :buildkite: fetch embedded assets'"
+      - "buildkite-agent artifact download 'server/site/**/*' ."
+      - "buildkite-agent artifact download 'server/docs/**/*' ."
+      - "echo '+++ :golang: make vet'"
+      - "make vet"
+
+  # ---------- rank 1: Go unit tests (non-server packages) ----------
+  - label: ":golang: go unit tests (non-server, race)"
+    key: "go-test-rest"
+    depends_on: "build-assets"
+    cache:
+      paths: [ ".cache/go-mod", ".cache/go-build" ]
+      name: "go-cache"
+    command:
+      - *go_setup
+      - "echo '--- :buildkite: fetch embedded assets'"
+      - "buildkite-agent artifact download 'server/site/**/*' ."
+      - "buildkite-agent artifact download 'server/docs/**/*' ."
+      - "echo '+++ :golang: go test -race (non-server packages)'"
+      - "go test -race $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vE 'ntfy/v2/(test|examples|tools|web|server)$$')"
+
+  # ---------- rank 3: static analysis ----------
+  - label: ":golang: staticcheck"
+    key: "staticcheck"
+    depends_on: "build-assets"
+    cache:
+      paths: [ ".cache/go-mod", ".cache/go-build" ]
+      name: "go-cache"
+    command:
+      - *go_setup
+      - "echo '--- :buildkite: fetch embedded assets'"
+      - "buildkite-agent artifact download 'server/site/**/*' ."
+      - "buildkite-agent artifact download 'server/docs/**/*' ."
+      - "echo '+++ :golang: make staticcheck'"
+      - "make staticcheck"
+
+  - label: ":golang: golint"
+    key: "golint"
+    depends_on: "build-assets"
+    cache:
+      paths: [ ".cache/go-mod", ".cache/go-build" ]
+      name: "go-cache"
+    command:
+      - *go_setup
+      - "echo '--- :buildkite: fetch embedded assets'"
+      - "buildkite-agent artifact download 'server/site/**/*' ."
+      - "buildkite-agent artifact download 'server/docs/**/*' ."
+      - "echo '+++ :golang: make lint'"
+      - "make lint"

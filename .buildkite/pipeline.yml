@@ -29,10 +29,15 @@ steps:
 
   - label: ":golang: go tests (server, race)"
     key: "go-test-server"
+    # The server package serves the embedded web app (TestServer_StaticSites,
+    # TestServer_WebEnabled), so it needs the real build output, not the
+    # cli-deps-static-sites placeholders. Reuse the artifact from web-build.
+    depends_on: "web-build"
     plugins:
       - docker#v5.11.0:
           image: "golang:1.27.4-bookworm"
     command: |
+      buildkite-agent artifact download "server/site/**/*" .
       make cli-deps-static-sites
       go test -race ./server
 
@@ -59,6 +64,8 @@ steps:
 
   - label: ":vite: web build"
     key: "web-build"
+    # Publishes server/site so go-test-server can serve the real web app.
+    artifact_paths: "server/site/**/*"
     plugins:
       - docker#v5.11.0:
           image: "node:24-bookworm"

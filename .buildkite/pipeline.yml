@@ -37,9 +37,9 @@ steps:
       - docker#v5.11.0:
           image: "golang:1.27.4-bookworm"
     command: |
-      NODE_TGZ="$$(curl -fsSL https://nodejs.org/dist/latest-v24.x/ | grep -oE 'node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | head -1)"
-      curl -fsSL "https://nodejs.org/dist/latest-v24.x/$${NODE_TGZ}" -o /tmp/node.txz
-      mkdir -p /opt/node && tar -C /opt/node --strip-components=1 -xJf /tmp/node.txz
+      NODE_TGZ="$$(curl -fsSL https://nodejs.org/dist/latest-v24.x/ | grep -oE 'node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.gz' | head -1)"
+      curl -fsSL "https://nodejs.org/dist/latest-v24.x/$${NODE_TGZ}" -o /tmp/node.tgz
+      mkdir -p /opt/node && tar -C /opt/node --strip-components=1 -xzf /tmp/node.tgz
       export PATH="/opt/node/bin:$${PATH}"
       make web
       make cli-deps-static-sites

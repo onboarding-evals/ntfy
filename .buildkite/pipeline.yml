@@ -1,0 +1,133 @@
+# Buildkite CI for ntfy.
+#
+# Each check runs as its own parallel step so a single failure is easy to spot.
+# Toolchains are pinned via official Docker images (Go from .go-version = 1.27.4,
+# Node 24) so the hosted agents don't need the project's toolchain pre-installed;
+# the golang/node images already ship gcc + make, which the cgo sqlite driver and
+# the -race detector require.
+#
+# Go compilation embeds server/site and server/docs via go:embed; the
+# `make cli-deps-static-sites` target creates the placeholder files that satisfies
+# this without a full web/docs build.
+
+agents:
+  queue: "linux-large"
+
+steps:
+  # ---------------------------------------------------------------------------
+  # Rank 1 - tests that need nothing but the code
+  # ---------------------------------------------------------------------------
+  - label: ":vitest: web unit tests"
+    key: "web-test"
+    plugins:
+      - docker#v5.11.0:
+          image: "node:24-bookworm"
+    command: |
+      cd web
+      npm ci
+      npm run test
+
+  - label: ":golang: go tests (server, race)"
+    key: "go-test-server"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      go test -race ./server
+
+  - label: ":golang: go tests (other packages, race)"
+    key: "go-test-rest"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      go test -race $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vE 'ntfy/v2/(test|examples|tools|web|server)$$')
+
+  # ---------------------------------------------------------------------------
+  # Rank 2 - compiling / building
+  # ---------------------------------------------------------------------------
+  - label: ":golang: go build"
+    key: "go-build"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      go build ./...
+
+  - label: ":vite: web build"
+    key: "web-build"
+    plugins:
+      - docker#v5.11.0:
+          image: "node:24-bookworm"
+    command: |
+      make web
+
+  # ---------------------------------------------------------------------------
+  # Rank 3 - lint and formatting
+  # ---------------------------------------------------------------------------
+  - label: ":golang: gofmt check"
+    key: "go-fmt-check"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make fmt-check
+
+  - label: ":golang: go vet"
+    key: "go-vet"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      make vet
+
+  - label: ":golang: golint"
+    key: "go-lint"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      make lint
+
+  - label: ":golang: staticcheck"
+    key: "go-staticcheck"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      make staticcheck
+
+  - label: ":golang: template check"
+    key: "go-template-check"
+    plugins:
+      - docker#v5.11.0:
+          image: "golang:1.27.4-bookworm"
+    command: |
+      make cli-deps-static-sites
+      make template-check
+
+  - label: ":prettier: web format check"
+    key: "web-fmt-check"
+    plugins:
+      - docker#v5.11.0:
+          image: "node:24-bookworm"
+    command: |
+      cd web
+      npm ci
+      npm run format:check
+
+  - label: ":eslint: web lint"
+    key: "web-lint"
+    plugins:
+      - docker#v5.11.0:
+          image: "node:24-bookworm"
+    command: |
+      cd web
+      npm ci
+      npm run lint

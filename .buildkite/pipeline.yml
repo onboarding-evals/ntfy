@@ -31,13 +31,17 @@ steps:
     key: "go-test-server"
     # The server package serves the embedded web app (TestServer_StaticSites,
     # TestServer_WebEnabled), so it needs the real build output, not the
-    # cli-deps-static-sites placeholders. Reuse the artifact from web-build.
-    depends_on: "web-build"
+    # cli-deps-static-sites placeholders. Build the web app (pinned Node 24)
+    # inside this step so it is embedded before the Go tests run.
     plugins:
       - docker#v5.11.0:
           image: "golang:1.27.4-bookworm"
     command: |
-      buildkite-agent artifact download "server/site/**/*" .
+      NODE_TGZ="$$(curl -fsSL https://nodejs.org/dist/latest-v24.x/ | grep -oE 'node-v24\.[0-9]+\.[0-9]+-linux-x64\.tar\.xz' | head -1)"
+      curl -fsSL "https://nodejs.org/dist/latest-v24.x/$${NODE_TGZ}" -o /tmp/node.txz
+      mkdir -p /opt/node && tar -C /opt/node --strip-components=1 -xJf /tmp/node.txz
+      export PATH="/opt/node/bin:$${PATH}"
+      make web
       make cli-deps-static-sites
       go test -race ./server
 
@@ -64,8 +68,6 @@ steps:
 
   - label: ":vite: web build"
     key: "web-build"
-    # Publishes server/site so go-test-server can serve the real web app.
-    artifact_paths: "server/site/**/*"
     plugins:
       - docker#v5.11.0:
           image: "node:24-bookworm"

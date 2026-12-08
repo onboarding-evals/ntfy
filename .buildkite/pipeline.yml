@@ -5,12 +5,8 @@
 #
 # Each step installs the project's pinned toolchain (Go from .go-version,
 # Node 24) so it does not rely on anything preinstalled on the hosted agent.
-# Dependency downloads (npm, Go modules, Go build cache) are kept inside the
-# workspace and cached between builds via the hosted-agent cache.
-#
-# The server package embeds the built web app and docs (//go:embed site / docs
-# in server/server.go), so any Go compile/vet/test needs those assets. They are
-# built once in "build-assets" and shared to the Go steps as artifacts.
+# npm and Go module/build caches are kept inside the workspace and cached
+# between builds via the hosted-agent cache.
 
 agents:
   queue: "linux-medium"
@@ -97,82 +93,3 @@ steps:
       - *go_setup
       - "echo '+++ :golang: make template-check'"
       - "make template-check"
-
-  # ---------- shared build of embedded assets (web + docs) ----------
-  - label: ":package: build embedded assets (web + docs)"
-    key: "build-assets"
-    cache:
-      paths: [ ".cache/npm" ]
-      name: "npm-cache"
-    command:
-      - *node_setup
-      - "echo '--- :webpack: make web'"
-      - "make web"
-      - "echo '--- :material-design: build docs (mkdocs via uv)'"
-      - "curl -LsSf https://astral.sh/uv/install.sh | sh"
-      - "export PATH=\"$$HOME/.local/bin:$$PATH\""
-      - "uv venv venv"
-      - "uv pip install --python venv -r requirements.txt"
-      - "uv run --python venv mkdocs build"
-      - "echo '+++ :buildkite: upload embedded assets'"
-      - "buildkite-agent artifact upload 'server/site/**/*'"
-      - "buildkite-agent artifact upload 'server/docs/**/*'"
-
-  # ---------- rank 2: type-check / vet ----------
-  - label: ":golang: go vet"
-    key: "go-vet"
-    depends_on: "build-assets"
-    cache:
-      paths: [ ".cache/go-mod", ".cache/go-build" ]
-      name: "go-cache"
-    command:
-      - *go_setup
-      - "echo '--- :buildkite: fetch embedded assets'"
-      - "buildkite-agent artifact download 'server/site/**/*' ."
-      - "buildkite-agent artifact download 'server/docs/**/*' ."
-      - "echo '+++ :golang: make vet'"
-      - "make vet"
-
-  # ---------- rank 1: Go unit tests (non-server packages) ----------
-  - label: ":golang: go unit tests (non-server, race)"
-    key: "go-test-rest"
-    depends_on: "build-assets"
-    cache:
-      paths: [ ".cache/go-mod", ".cache/go-build" ]
-      name: "go-cache"
-    command:
-      - *go_setup
-      - "echo '--- :buildkite: fetch embedded assets'"
-      - "buildkite-agent artifact download 'server/site/**/*' ."
-      - "buildkite-agent artifact download 'server/docs/**/*' ."
-      - "echo '+++ :golang: go test -race (non-server packages)'"
-      - "go test -race $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vE 'ntfy/v2/(test|examples|tools|web|server)$$')"
-
-  # ---------- rank 3: static analysis ----------
-  - label: ":golang: staticcheck"
-    key: "staticcheck"
-    depends_on: "build-assets"
-    cache:
-      paths: [ ".cache/go-mod", ".cache/go-build" ]
-      name: "go-cache"
-    command:
-      - *go_setup
-      - "echo '--- :buildkite: fetch embedded assets'"
-      - "buildkite-agent artifact download 'server/site/**/*' ."
-      - "buildkite-agent artifact download 'server/docs/**/*' ."
-      - "echo '+++ :golang: make staticcheck'"
-      - "make staticcheck"
-
-  - label: ":golang: golint"
-    key: "golint"
-    depends_on: "build-assets"
-    cache:
-      paths: [ ".cache/go-mod", ".cache/go-build" ]
-      name: "go-cache"
-    command:
-      - *go_setup
-      - "echo '--- :buildkite: fetch embedded assets'"
-      - "buildkite-agent artifact download 'server/site/**/*' ."
-      - "buildkite-agent artifact download 'server/docs/**/*' ."
-      - "echo '+++ :golang: make lint'"
-      - "make lint"

@@ -1,0 +1,68 @@
+# Buildkite CI for ntfy
+#
+# Runtime shell variables are escaped as $$ so Buildkite's pipeline-upload
+# interpolation leaves them for the agent shell to expand.
+#
+# Each step is self-contained: it installs the project's pinned toolchain
+# (Go from .go-version, Node 24) before running the check, so it does not
+# rely on anything being preinstalled on the hosted agent.
+
+agents:
+  queue: "linux-medium"
+
+_node_setup: &node_setup |-
+  set -euo pipefail
+  echo "--- :nodejs: Installing Node 24"
+  curl -fsSL https://nodejs.org/dist/latest-v24.x/SHASUMS256.txt -o /tmp/node-shasums.txt
+  NODE_TARBALL=$$(grep 'linux-x64.tar.gz' /tmp/node-shasums.txt | head -1 | awk '{print $$2}')
+  curl -fsSL "https://nodejs.org/dist/latest-v24.x/$${NODE_TARBALL}" -o /tmp/node.tar.gz
+  rm -rf "$$HOME/node" && mkdir -p "$$HOME/node"
+  tar -C "$$HOME/node" --strip-components=1 -xzf /tmp/node.tar.gz
+  export PATH="$$HOME/node/bin:$$PATH"
+  node --version && npm --version
+
+_go_setup: &go_setup |-
+  set -euo pipefail
+  GOVER=$$(cat .go-version)
+  echo "--- :golang: Installing Go $${GOVER}"
+  curl -fsSL "https://go.dev/dl/go$${GOVER}.linux-amd64.tar.gz" -o /tmp/go.tar.gz
+  rm -rf "$$HOME/goroot" && mkdir -p "$$HOME/goroot"
+  tar -C "$$HOME/goroot" --strip-components=1 -xzf /tmp/go.tar.gz
+  export GOPATH="$$HOME/go"
+  export PATH="$$HOME/goroot/bin:$$GOPATH/bin:$$PATH"
+  go version
+
+steps:
+  - label: ":javascript: web unit tests (vitest)"
+    key: "web-test"
+    command:
+      - *node_setup
+      - "echo '--- :npm: install'"
+      - "cd web && npm ci"
+      - "echo '+++ :vitest: run'"
+      - "npm run test"
+
+  - label: ":eslint: web lint"
+    key: "web-lint"
+    command:
+      - *node_setup
+      - "echo '--- :npm: install'"
+      - "cd web && npm ci"
+      - "echo '+++ :eslint: lint'"
+      - "npm run lint"
+
+  - label: ":prettier: web format check"
+    key: "web-fmt-check"
+    command:
+      - *node_setup
+      - "echo '--- :npm: install'"
+      - "cd web && npm ci"
+      - "echo '+++ :prettier: format:check'"
+      - "npm run format:check"
+
+  - label: ":golang: go format check (gofmt)"
+    key: "go-fmt-check"
+    command:
+      - *go_setup
+      - "echo '+++ :golang: gofmt -l'"
+      - "out=$$(gofmt -l .); if [ -n \"$$out\" ]; then echo 'Unformatted files:'; echo \"$$out\"; exit 1; fi; echo 'All Go files gofmt-clean'"

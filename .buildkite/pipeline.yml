@@ -1,0 +1,284 @@
+# Buildkite pipeline for ntfy — mirrors the checks GitHub Actions runs on pull requests
+# (.github/workflows/test.yaml and build.yaml), one step per check.
+#
+# Toolchains are pinned via container images (docker plugin) so the build does not
+# depend on what the hosted agents happen to have installed:
+#   - Go      golang:1.27.4   (.go-version pins 1.27.4; CGO/sqlite build in-image)
+#   - Node    node:24         (.github/workflows pin node 24)
+#   - Python  python:3.12     (for the mkdocs documentation build)
+#
+# Dependency downloads are cached on checkout-relative paths so the hosted-agent
+# cache volumes can persist them between builds.
+
+steps:
+  # ---------------------------------------------------------------------------
+  # Rank 2 — build the web app and the documentation.
+  # ---------------------------------------------------------------------------
+  - label: ":javascript: build web app"
+    key: "web-build"
+    command: |
+      set -eu
+      export npm_config_cache="$$PWD/web/.npmcache"
+      make web
+    timeout_in_minutes: 20
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "npm-cache"
+      paths:
+        - "web/.npmcache"
+    plugins:
+      - docker#v5.12.0:
+          image: "node:24"
+
+  - label: ":book: build docs"
+    key: "docs-build"
+    command: |
+      set -eu
+      make docs
+    timeout_in_minutes: 15
+    agents:
+      queue: "linux-small"
+    plugins:
+      - docker#v5.12.0:
+          image: "python:3.12"
+
+  # ---------------------------------------------------------------------------
+  # Rank 1 — tests that need nothing but the code.
+  # ---------------------------------------------------------------------------
+  - label: ":vitest: web tests"
+    key: "web-test"
+    command: |
+      set -eu
+      export npm_config_cache="$$PWD/web/.npmcache"
+      make web-deps web-test
+    timeout_in_minutes: 15
+    agents:
+      queue: "linux-small"
+    cache:
+      name: "npm-cache"
+      paths:
+        - "web/.npmcache"
+    plugins:
+      - docker#v5.12.0:
+          image: "node:24"
+
+  # The server package embeds and serves the web app (server/site) and docs
+  # (server/docs); several server tests request /app.html, /sw.js, / etc. and
+  # assert on the real build output, so the web app must be built first. Node is
+  # installed the same way the project's Dockerfile-build does (nodesource).
+  # Docs only need to exist for the //go:embed to compile (served /docs -> 301),
+  # so a placeholder file is enough.
+  - label: ":go: server tests (-race)"
+    key: "go-test-server"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      apt-get update
+      apt-get install -y ca-certificates curl gnupg
+      mkdir -p /etc/apt/keyrings
+      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+      apt-get update
+      apt-get install -y nodejs
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      export npm_config_cache="$$PWD/web/.npmcache"
+      make web
+      mkdir -p server/docs && touch server/docs/index.html
+      go test -race ./server
+    timeout_in_minutes: 35
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "server-test-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+        - "web/.npmcache"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: other package tests (-race)"
+    key: "go-test-rest"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      make cli-deps-static-sites
+      go test -race $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vE 'ntfy/v2/(test|examples|tools|web|server)$$')
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  # ---------------------------------------------------------------------------
+  # Rank 2 — compile the project (host single-arch server+client build).
+  # ---------------------------------------------------------------------------
+  - label: ":hammer: build server/client binary"
+    key: "go-build"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      make cli-linux-server
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  # ---------------------------------------------------------------------------
+  # Rank 3 — lint and formatting.
+  # ---------------------------------------------------------------------------
+  - label: ":eslint: web lint"
+    key: "web-lint"
+    command: |
+      set -eu
+      export npm_config_cache="$$PWD/web/.npmcache"
+      make web-deps web-lint
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    cache:
+      name: "npm-cache"
+      paths:
+        - "web/.npmcache"
+    plugins:
+      - docker#v5.12.0:
+          image: "node:24"
+
+  - label: ":prettier: web format check"
+    key: "web-fmt-check"
+    command: |
+      set -eu
+      export npm_config_cache="$$PWD/web/.npmcache"
+      make web-deps web-fmt-check
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    cache:
+      name: "npm-cache"
+      paths:
+        - "web/.npmcache"
+    plugins:
+      - docker#v5.12.0:
+          image: "node:24"
+
+  - label: ":go: gofmt check"
+    key: "go-fmt-check"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      make fmt-check
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: go vet"
+    key: "go-vet"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      make cli-deps-static-sites
+      make vet
+    timeout_in_minutes: 20
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: golint"
+    key: "go-lint"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      make cli-deps-static-sites
+      make lint
+    timeout_in_minutes: 20
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: staticcheck"
+    key: "go-staticcheck"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      make cli-deps-static-sites
+      make staticcheck
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: template-check"
+    key: "go-template-check"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild"
+      make template-check
+    timeout_in_minutes: 15
+    agents:
+      queue: "linux-small"
+    cache:
+      name: "go-cache"
+      paths:
+        - ".cache/gomod"
+        - ".cache/gobuild"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: go-check"
+    key: "go-check"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      make go-check
+    timeout_in_minutes: 10
+    agents:
+      queue: "linux-small"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"

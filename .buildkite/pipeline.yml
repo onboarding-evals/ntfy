@@ -1,32 +1,89 @@
-# Buildkite pipeline for ntfy — mirrors the checks GitHub Actions runs on pull requests
-# (.github/workflows/test.yaml and build.yaml), one step per check.
+# Buildkite pipeline for ntfy — mirrors the checks GitHub Actions runs on pull
+# requests (.github/workflows/test.yaml and build.yaml), one step per check.
 #
-# Toolchains are pinned via container images (docker plugin) so the build does not
-# depend on what the hosted agents happen to have installed:
+# Toolchains are pinned via container images (docker plugin) so the build does
+# not depend on what the hosted agents happen to have installed:
 #   - Go      golang:1.27.4   (.go-version pins 1.27.4; CGO/sqlite build in-image)
 #   - Node    node:24         (.github/workflows pin node 24)
 #   - Python  python:3.12     (for the mkdocs documentation build)
 #
-# Dependency downloads are cached on checkout-relative paths so the hosted-agent
-# cache volumes can persist them between builds.
+# Dependency-download caching was tried via the hosted-agent `cache:` key but the
+# cache volume mounted empty on the following build (npm re-downloaded every
+# package), so it was removed per "remove the cache if it does not restore".
+#
+# docs.yaml (push to main only) and release.yaml (tags only) are not PR checks
+# and are omitted. NTFY_TEST_S3_URL is a secret that is not available here, so
+# the S3-backed subtests skip themselves (as they do upstream without the secret).
 
 steps:
-  # ---------------------------------------------------------------------------
-  # Rank 2 — build the web app and the documentation.
-  # ---------------------------------------------------------------------------
+  # ===========================================================================
+  # Rank 1 — tests that need nothing but the code.
+  # ===========================================================================
+  - label: ":vitest: web tests"
+    key: "web-test"
+    command: |
+      set -eu
+      make web-deps web-test
+    timeout_in_minutes: 15
+    agents:
+      queue: "linux-small"
+    plugins:
+      - docker#v5.12.0:
+          image: "node:24"
+
+  # The server package embeds and serves the web app (server/site); several
+  # server tests request /, /app.html, /sw.js, /mytopic etc. and assert on the
+  # real build output, so the web app must be built first. Node is installed the
+  # same way the project's Dockerfile-build does (nodesource). The docs dir only
+  # needs to exist for the //go:embed to compile (served /docs -> 301), so a
+  # placeholder file is enough.
+  - label: ":go: server tests (-race)"
+    key: "go-test-server"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      apt-get update
+      apt-get install -y ca-certificates curl gnupg
+      mkdir -p /etc/apt/keyrings
+      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+      apt-get update
+      apt-get install -y nodejs
+      export CGO_ENABLED=1
+      make web
+      mkdir -p server/docs && touch server/docs/index.html
+      go test -race ./server
+    timeout_in_minutes: 35
+    agents:
+      queue: "linux-medium"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  - label: ":go: other package tests (-race)"
+    key: "go-test-rest"
+    command: |
+      set -eu
+      export CGO_ENABLED=1
+      bash .buildkite/go-rest-tests.sh
+    timeout_in_minutes: 25
+    agents:
+      queue: "linux-medium"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  # ===========================================================================
+  # Rank 2 — compile/build the project and the documentation.
+  # ===========================================================================
   - label: ":javascript: build web app"
     key: "web-build"
     command: |
       set -eu
-      export npm_config_cache="$$PWD/web/.npmcache"
       make web
     timeout_in_minutes: 20
     agents:
       queue: "linux-medium"
-    cache:
-      name: "npm-cache"
-      paths:
-        - "web/.npmcache"
     plugins:
       - docker#v5.12.0:
           image: "node:24"
@@ -43,120 +100,31 @@ steps:
       - docker#v5.12.0:
           image: "python:3.12"
 
-  # ---------------------------------------------------------------------------
-  # Rank 1 — tests that need nothing but the code.
-  # ---------------------------------------------------------------------------
-  - label: ":vitest: web tests"
-    key: "web-test"
-    command: |
-      set -eu
-      export npm_config_cache="$$PWD/web/.npmcache"
-      make web-deps web-test
-    timeout_in_minutes: 15
-    agents:
-      queue: "linux-small"
-    cache:
-      name: "npm-cache"
-      paths:
-        - "web/.npmcache"
-    plugins:
-      - docker#v5.12.0:
-          image: "node:24"
-
-  # The server package embeds and serves the web app (server/site) and docs
-  # (server/docs); several server tests request /app.html, /sw.js, / etc. and
-  # assert on the real build output, so the web app must be built first. Node is
-  # installed the same way the project's Dockerfile-build does (nodesource).
-  # Docs only need to exist for the //go:embed to compile (served /docs -> 301),
-  # so a placeholder file is enough.
-  - label: ":go: server tests (-race)"
-    key: "go-test-server"
-    command: |
-      set -eu
-      git config --global --add safe.directory '*' || true
-      apt-get update
-      apt-get install -y ca-certificates curl gnupg
-      mkdir -p /etc/apt/keyrings
-      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
-      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
-      apt-get update
-      apt-get install -y nodejs
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
-      export npm_config_cache="$$PWD/web/.npmcache"
-      make web
-      mkdir -p server/docs && touch server/docs/index.html
-      go test -race ./server
-    timeout_in_minutes: 35
-    agents:
-      queue: "linux-medium"
-    cache:
-      name: "server-test-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
-        - "web/.npmcache"
-    plugins:
-      - docker#v5.12.0:
-          image: "golang:1.27.4"
-
-  - label: ":go: other package tests (-race)"
-    key: "go-test-rest"
-    command: |
-      set -eu
-      git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
-      make cli-deps-static-sites
-      go test -race $$(go list -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vE 'ntfy/v2/(test|examples|tools|web|server)$$')
-    timeout_in_minutes: 25
-    agents:
-      queue: "linux-medium"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
-    plugins:
-      - docker#v5.12.0:
-          image: "golang:1.27.4"
-
-  # ---------------------------------------------------------------------------
-  # Rank 2 — compile the project (host single-arch server+client build).
-  # ---------------------------------------------------------------------------
-  - label: ":hammer: build server/client binary"
+  - label: ":hammer: build server/client binary (host arch)"
     key: "go-build"
     command: |
       set -eu
       git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      export CGO_ENABLED=1
       make cli-linux-server
     timeout_in_minutes: 25
     agents:
       queue: "linux-medium"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
 
-  # ---------------------------------------------------------------------------
+  # ===========================================================================
   # Rank 3 — lint and formatting.
-  # ---------------------------------------------------------------------------
+  # ===========================================================================
   - label: ":eslint: web lint"
     key: "web-lint"
     command: |
       set -eu
-      export npm_config_cache="$$PWD/web/.npmcache"
       make web-deps web-lint
     timeout_in_minutes: 10
     agents:
       queue: "linux-small"
-    cache:
-      name: "npm-cache"
-      paths:
-        - "web/.npmcache"
     plugins:
       - docker#v5.12.0:
           image: "node:24"
@@ -165,15 +133,10 @@ steps:
     key: "web-fmt-check"
     command: |
       set -eu
-      export npm_config_cache="$$PWD/web/.npmcache"
       make web-deps web-fmt-check
     timeout_in_minutes: 10
     agents:
       queue: "linux-small"
-    cache:
-      name: "npm-cache"
-      paths:
-        - "web/.npmcache"
     plugins:
       - docker#v5.12.0:
           image: "node:24"
@@ -196,17 +159,12 @@ steps:
     command: |
       set -eu
       git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      export CGO_ENABLED=1
       make cli-deps-static-sites
       make vet
     timeout_in_minutes: 20
     agents:
       queue: "linux-medium"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
@@ -216,17 +174,12 @@ steps:
     command: |
       set -eu
       git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      export CGO_ENABLED=1
       make cli-deps-static-sites
       make lint
     timeout_in_minutes: 20
     agents:
       queue: "linux-medium"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
@@ -236,17 +189,12 @@ steps:
     command: |
       set -eu
       git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild" CGO_ENABLED=1
+      export CGO_ENABLED=1
       make cli-deps-static-sites
       make staticcheck
     timeout_in_minutes: 25
     agents:
       queue: "linux-medium"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
@@ -256,16 +204,10 @@ steps:
     command: |
       set -eu
       git config --global --add safe.directory '*' || true
-      export GOMODCACHE="$$PWD/.cache/gomod" GOCACHE="$$PWD/.cache/gobuild"
       make template-check
     timeout_in_minutes: 15
     agents:
       queue: "linux-small"
-    cache:
-      name: "go-cache"
-      paths:
-        - ".cache/gomod"
-        - ".cache/gobuild"
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
@@ -282,3 +224,89 @@ steps:
     plugins:
       - docker#v5.12.0:
           image: "golang:1.27.4"
+
+  # ===========================================================================
+  # Rank 4 — tests that need a service started inside the build (PostgreSQL).
+  # test.yaml runs the whole matrix against a postgres:17 service; the DB-backed
+  # subtests skip when NTFY_TEST_DATABASE_URL is unset (the rank-1 runs above).
+  # Here PostgreSQL is started as a sidecar container so those subtests run.
+  # Runs natively on the agent (not via the docker plugin) so it can manage the
+  # sidecar container and its network.
+  # ===========================================================================
+  - label: ":postgres: other package tests + PostgreSQL (-race)"
+    key: "go-test-rest-postgres"
+    command: |
+      set -eu
+      cleanup() { docker rm -f ntfy-ci-pg >/dev/null 2>&1 || true; docker network rm ntfy-ci-net >/dev/null 2>&1 || true; }
+      trap cleanup EXIT
+      docker network create ntfy-ci-net
+      docker run -d --name ntfy-ci-pg --network ntfy-ci-net \
+        -e POSTGRES_USER=ntfy -e POSTGRES_PASSWORD=ntfy -e POSTGRES_DB=ntfy_test \
+        postgres:17
+      echo "Waiting for PostgreSQL to accept connections..."
+      for i in $$(seq 1 30); do
+        if docker exec ntfy-ci-pg pg_isready -U ntfy -d ntfy_test >/dev/null 2>&1; then
+          echo "PostgreSQL is ready"; break
+        fi
+        if [ "$$i" = "30" ]; then echo "PostgreSQL did not become ready in time" >&2; exit 1; fi
+        sleep 2
+      done
+      docker run --rm --network ntfy-ci-net -v "$$PWD":/workdir -w /workdir \
+        -e CGO_ENABLED=1 \
+        -e NTFY_TEST_DATABASE_URL="postgres://ntfy:ntfy@ntfy-ci-pg:5432/ntfy_test?sslmode=disable" \
+        golang:1.27.4 bash .buildkite/go-rest-tests.sh
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-medium"
+
+  # ===========================================================================
+  # Rank 6 — the project build repeated across more OSes/architectures.
+  # build.yaml's "build" job runs `make build`, which builds the web app, the
+  # docs and (via GoReleaser) the server/client for linux amd64/armv6/armv7/arm64,
+  # windows amd64 and a macOS universal binary. `goreleaser build` only compiles;
+  # it does not package or publish. Cross compilers + node + python are installed
+  # the same way the project's build-deps-ubuntu target expects them.
+  # ===========================================================================
+  - label: ":package: build all targets (make build, GoReleaser)"
+    key: "go-build-all"
+    command: |
+      set -eu
+      git config --global --add safe.directory '*' || true
+      apt-get update
+      # The cross GCCs need their matching cross libc headers (libc6-dev-*-cross);
+      # without them CGO fails with "bits/libc-header-start.h: No such file".
+      apt-get install -y \
+        gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi gcc-mingw-w64-x86-64 \
+        libc6-dev-arm64-cross libc6-dev-armel-cross \
+        python3 python3-venv python3-pip jq curl gnupg ca-certificates binutils file
+      mkdir -p /etc/apt/keyrings
+      curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg
+      echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_24.x nodistro main" > /etc/apt/sources.list.d/nodesource.list
+      apt-get update
+      apt-get install -y nodejs
+      make build
+      make cli-build-results
+    timeout_in_minutes: 45
+    agents:
+      queue: "linux-large"
+    plugins:
+      - docker#v5.12.0:
+          image: "golang:1.27.4"
+
+  # ===========================================================================
+  # Rank 7 — container image build. build.yaml's "docker-build" job builds
+  # Dockerfile-build (kept from going stale, see #1962) and runs the image.
+  # The image is built but never pushed. Runs natively so Docker is available.
+  # ===========================================================================
+  - label: ":docker: build Dockerfile-build image"
+    key: "docker-build"
+    command: |
+      set -eu
+      export DOCKER_BUILDKIT=1
+      # Hosted agents use a BuildKit builder with a remote driver, which leaves the
+      # image only in the build cache; --load imports it so `docker run` can find it.
+      docker build --load --file Dockerfile-build --tag ntfy-build .
+      docker run --rm ntfy-build --help
+    timeout_in_minutes: 30
+    agents:
+      queue: "linux-large"
